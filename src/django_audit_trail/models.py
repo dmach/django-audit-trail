@@ -276,6 +276,12 @@ class AuditedModel(models.Model):
     def save(self, *args, **kwargs):
         if self.pk is not None:
             self._assert_anchor_immutable()
+            if self.revoked_event_id is not None:
+                raise AuditTrailActionForbidden(
+                    "Saving a deleted audited instance",
+                    reason="it was revoked and can no longer be modified",
+                    alternative="Create a new audited instance instead.",
+                )
             event = get_audit_trail_event()
             draft = self.__dict__.get("_draft_state")
             if draft is not None:
@@ -288,6 +294,12 @@ class AuditedModel(models.Model):
                 "Pre-assigning the creation event of an audited instance",
                 reason="the creation event is assigned by the audit trail to keep the history honest",
                 alternative="Leave created_event unset and save inside an audit_trail_event() context.",
+            )
+        if self.revoked_event_id is not None:
+            raise AuditTrailActionForbidden(
+                "Pre-assigning the revocation event of an audited instance",
+                reason="the revocation event is assigned by the audit trail to keep the history honest",
+                alternative="Leave revoked_event unset and call .delete() inside an audit_trail_event() context.",
             )
         event = get_audit_trail_event()
         self.created_event = event
@@ -305,6 +317,18 @@ class AuditedModel(models.Model):
         self.__dict__["_frozen_pk"] = self.pk
         self.__dict__["_frozen_created_event_id"] = self.created_event_id
         self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
+
+    def delete(self, *args, **kwargs):
+        if self.pk is None:
+            raise AuditTrailError("Cannot delete an unsaved object.")
+        self._assert_anchor_immutable()
+        event = get_audit_trail_event()
+        if self.revoked_event_id is not None:
+            return 0, {}
+        self.revoked_event = event
+        # Anchor-only revocation: state rows stay untouched so the history of a deleted object remains readable.
+        models.Model.save(self, update_fields=["revoked_event"])
+        return 1, {type(self): 1}
 
     def _commit_update(self, event, current):
         draft = self.__dict__["_draft_state"]
