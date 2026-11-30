@@ -1,7 +1,7 @@
 """Update path: state history, clobbering, no-op skip, snapshot tracking."""
 
 import pytest
-from django.db import connection
+from django.db import DataError, connection
 from django.test.utils import CaptureQueriesContext
 
 from django_audit_trail import AuditTrailActionForbidden, AuditTrailError, audit_trail_event
@@ -56,7 +56,7 @@ def test_update_copies_untouched_fields_from_the_active_state(alice):
 
 
 @pytest.mark.django_db
-def test_noop_save_writes_nothing_and_costs_no_queries(alice):
+def test_noop_save_writes_nothing_but_still_checks_the_snapshot(alice):
     article = _create(user=alice)
     fetched = Article.objects.get(pk=article.pk)
     value = fetched.title
@@ -64,7 +64,8 @@ def test_noop_save_writes_nothing_and_costs_no_queries(alice):
         with CaptureQueriesContext(connection) as captured:
             fetched.title = value
             fetched.save()
-    assert len(captured.captured_queries) == 0
+    # The lock and the fresh-state re-check are mandatory; only the writes are skipped.
+    assert len(captured.captured_queries) == 2
     assert ArticleState.objects.count() == 1
     assert ArticleState.objects.get().revoked_event_id is None
 
@@ -145,7 +146,6 @@ def test_snapshot_event_id_tracks_the_update_event(alice):
 
 
 @pytest.mark.django_db
-@pytest.mark.xfail(strict=True, reason="stale-snapshot rejection not implemented yet")
 def test_stale_snapshot_write_is_rejected(alice, bob):
     article = _create(title="T", body="B", user=alice)
 
@@ -195,3 +195,80 @@ def test_anchor_field_change_is_rejected(alice):
             article.save()
 
     assert IsbnArticle.objects.get(pk=article.pk).isbn == "9780000000001"
+
+
+@pytest.mark.django_db
+def test_save_rejects_update_fields(alice):
+    article = _create(user=alice)
+    article.title = "X"
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailActionForbidden, match="update_fields"):
+            article.save(update_fields=["title"])
+    assert ArticleState.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_save_rejects_force_update_and_force_insert_on_existing(alice):
+    article = _create(user=alice)
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailActionForbidden, match="force_update"):
+            article.save(force_update=True)
+        with pytest.raises(AuditTrailActionForbidden, match="force_insert"):
+            article.save(force_insert=True)
+
+
+@pytest.mark.django_db
+def test_save_rejects_non_default_using(alice):
+    article = _create(user=alice)
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailActionForbidden, match="multi-database"):
+            article.save(using="replica")
+
+    with audit_trail_event(user=alice):
+        new = Article()
+        new.title = "X"
+        new.body = "Y"
+        with pytest.raises(AuditTrailActionForbidden, match="multi-database"):
+            new.save(using="replica")
+
+
+@pytest.mark.django_db
+def test_save_rejects_an_instance_loaded_from_another_database(alice):
+    article = _create(user=alice)
+    article._state.db = "replica"
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailActionForbidden, match="multi-database"):
+            article.save()
+
+
+@pytest.mark.django_db
+def test_query_count_for_dirty_save_and_delete(alice):
+    article = _create(user=alice)
+    fetched = Article.objects.get(pk=article.pk)
+    fetched.title = "T2"
+    with audit_trail_event(user=alice):
+        with CaptureQueriesContext(connection) as captured:
+            fetched.save()
+    # anchor lock + fresh active state + revoke + insert
+    assert len(captured.captured_queries) == 4
+
+    with audit_trail_event(user=alice):
+        with CaptureQueriesContext(connection) as captured:
+            fetched.delete()
+    # anchor lock + revocation update
+    assert len(captured.captured_queries) == 2
+
+
+@pytest.mark.django_db
+def test_failed_create_then_resave_raises_audit_trail_error(alice):
+    article = Article()
+    article.title = "x" * 300
+    article.body = "b"
+    with pytest.raises(DataError):
+        with audit_trail_event(user=alice):
+            article.save()
+
+    article.title = "ok"
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailError, match="provenance"):
+            article.save()

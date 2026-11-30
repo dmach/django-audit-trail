@@ -112,3 +112,14 @@ def test_queryset_delete_is_forbidden(alice):
         Article.objects.filter(pk=article.pk).delete()
     # The refusal happens before any write; the row survives.
     assert Article.objects.filter(pk=article.pk).exists()
+
+
+@pytest.mark.django_db
+def test_delete_rejects_keep_parents_and_non_default_using(alice):
+    article = _create(user=alice)
+    with audit_trail_event(user=alice):
+        with pytest.raises(AuditTrailActionForbidden, match="keep_parents"):
+            article.delete(keep_parents=True)
+        with pytest.raises(AuditTrailActionForbidden, match="multi-database"):
+            article.delete(using="replica")
+    assert Article.objects.filter(pk=article.pk).exists()

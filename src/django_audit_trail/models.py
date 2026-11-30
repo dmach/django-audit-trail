@@ -5,7 +5,7 @@ use the lazy ``__getattr__`` exported by the package instead.
 """
 
 from django.conf import settings
-from django.db import models
+from django.db import DEFAULT_DB_ALIAS, models
 from django.db.backends.utils import names_digest
 from django.db.models import Q
 from django.db.models.signals import class_prepared
@@ -252,11 +252,7 @@ class AuditedModel(models.Model):
             prefetched = self.__dict__.get("_active_states_prefetch")
             if prefetched is None:
                 prefetched = list(self._active_states().filter(anchor=self))
-            if len(prefetched) != 1:
-                raise AuditTrailError(
-                    f"Expected exactly one active state for {type(self).__name__} {self.pk}, found {len(prefetched)}."
-                )
-            state = prefetched[0]
+            state = self._single_active(prefetched)
             self.__dict__["_state_instance"] = state
             # Store the event id this data was read at.
             # If the object changed since, save() refuses instead of overwriting the newer values.
@@ -285,21 +281,69 @@ class AuditedModel(models.Model):
         instance.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(instance)
         return instance
 
+    def _validate_write_options(self, method, args, kwargs, *, allow_force_insert=False):
+        if args:
+            raise AuditTrailActionForbidden(
+                f"Passing positional arguments to .{method}()",
+                reason="audited writes do not support partial or forced write modes",
+                alternative=f"Call .{method}() without positional arguments.",
+            )
+
+        using = kwargs.pop("using", None)
+        loaded_from = getattr(self._state, "db", None)
+        if using not in (None, DEFAULT_DB_ALIAS) or (loaded_from is not None and loaded_from != DEFAULT_DB_ALIAS):
+            offending = using if using not in (None, DEFAULT_DB_ALIAS) else loaded_from
+            raise AuditTrailActionForbidden(
+                f"Writing audited instances to database '{offending}'",
+                reason=(
+                    "multi-database support is not implemented; the anchor, its state rows and "
+                    "the event must share one database"
+                ),
+                alternative=f"Use the default database alias '{DEFAULT_DB_ALIAS}'.",
+            )
+
+        force_insert = kwargs.pop("force_insert", False)
+        if force_insert and not allow_force_insert:
+            raise AuditTrailActionForbidden(
+                f"Passing force_insert=True to .{method}()",
+                reason="an existing audited instance cannot be inserted again",
+                alternative=f"Call .{method}() without force_insert.",
+            )
+
+        for name in ("force_update", "keep_parents", "force_save"):
+            if kwargs.pop(name, False):
+                raise AuditTrailActionForbidden(
+                    f"Passing {name}=True to .{method}()",
+                    reason="audited writes always commit a full state snapshot",
+                    alternative=f"Call .{method}() without {name}.",
+                )
+
+        update_fields = kwargs.pop("update_fields", None)
+        if update_fields is not None:
+            raise AuditTrailActionForbidden(
+                f"Passing update_fields to .{method}()",
+                reason="a state row is a self-contained snapshot; partial updates are not supported",
+                alternative="Assign every changed field and call .save() to commit a full snapshot.",
+            )
+
+        if kwargs:
+            unsupported = ", ".join(sorted(kwargs))
+            raise AuditTrailActionForbidden(
+                f"Passing unsupported arguments to .{method}(): {unsupported}",
+                reason="the audited write path only accepts the arguments it can honour",
+                alternative=f"Call .{method}() without those arguments.",
+            )
+
     def save(self, *args, **kwargs):
+        self._validate_write_options("save", args, kwargs, allow_force_insert=self.pk is None)
         if self.pk is not None:
             self._assert_anchor_immutable()
             if self.revoked_event_id is not None:
-                raise AuditTrailActionForbidden(
-                    "Saving a deleted audited instance",
-                    reason="it was revoked and can no longer be modified",
-                    alternative="Create a new audited instance instead.",
-                )
+                self._raise_deleted_instance()
             event = get_audit_trail_event()
-            draft = self.__dict__.get("_draft_state")
-            if draft is not None:
-                current = self._current_state
-                if any(getattr(draft, name) != getattr(current, name) for name in self._state_field_names):
-                    self._commit_update(event, current)
+            if self.__dict__.get("_draft_state") is not None:
+                # Always lock and re-check: a locally equal draft can still be stale.
+                self._commit_update_checked(event)
             return
         if self.created_event_id is not None:
             raise AuditTrailActionForbidden(
@@ -316,7 +360,14 @@ class AuditedModel(models.Model):
         event = get_audit_trail_event()
         self.created_event = event
         kwargs["force_insert"] = True
-        super().save(*args, **kwargs)
+        # Bypass AuditedModel.save_base(): this is the audited create path itself.
+        super().save_base(*args, **kwargs)
+
+        # Freeze the identity now: if the state-row insert below fails,
+        # the next save() would otherwise trip the primary key tamper guard.
+        self.__dict__["_frozen_pk"] = self.pk
+        self.__dict__["_frozen_created_event_id"] = self.created_event_id
+        self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
         draft = self._draft_state
         draft.created_event = event
         # The draft may have been built before the anchor had a primary key.
@@ -326,21 +377,78 @@ class AuditedModel(models.Model):
         self.__dict__["_state_instance"] = draft
         del self.__dict__["_draft_state"]
         self.__dict__["_snapshot_event_id"] = event.pk
-        self.__dict__["_frozen_pk"] = self.pk
-        self.__dict__["_frozen_created_event_id"] = self.created_event_id
-        self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
 
     def delete(self, *args, **kwargs):
+        """Soft-delete: revoke the anchor instead of removing rows.
+
+        This deliberately diverges from Django's ``Model.delete()``: it sends
+        no ``pre_delete``/``post_delete`` signals, performs no cascade, and
+        leaves the state history untouched.
+        """
+        self._validate_write_options("delete", args, kwargs)
         if self.pk is None:
             raise AuditTrailError("Cannot delete an unsaved object.")
         self._assert_anchor_immutable()
         event = get_audit_trail_event()
         if self.revoked_event_id is not None:
             return 0, {}
-        self.revoked_event = event
+        locked = self._locked_anchor()
+        if locked.revoked_event_id is not None:
+            return 0, {}
+        locked.revoked_event = event
         # Anchor-only revocation: state rows stay untouched so the history of a deleted object remains readable.
-        models.Model.save(self, update_fields=["revoked_event"])
+        super(AuditedModel, locked).save_base(update_fields=["revoked_event"])
+        self.revoked_event = event
         return 1, {type(self): 1}
+
+    def save_base(self, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Saving audited instances via save_base()",
+            reason="it bypasses the audit trail's event and history rules",
+            alternative="Use .save() or .delete() inside an audit_trail_event() context.",
+        )
+
+    def _locked_anchor(self):
+        # Wait for concurrent writers to finish: they serialize on this anchor row.
+        # A bare queryset avoids the active-states prefetch that all_objects adds.
+        try:
+            return models.QuerySet(model=type(self), using=self._state.db).select_for_update().get(pk=self.pk)
+        except type(self).DoesNotExist as exc:
+            raise AuditTrailError(
+                f"State provenance is unknown for {type(self).__name__} {self.pk}: "
+                "the anchor row no longer exists. Re-fetch or recreate the instance."
+            ) from exc
+
+    def _commit_update_checked(self, event):
+        # Under the anchor lock, commit only if the state the draft derives from is still current.
+        locked = self._locked_anchor()
+        if locked.revoked_event_id is not None:
+            self._raise_deleted_instance()
+        fresh = self._single_active(list(type(self)._active_states().filter(anchor=locked)))
+        snapshot = self.__dict__.get("_snapshot_event_id")
+        if snapshot is None:
+            raise AuditTrailError(
+                "This instance has no recorded read provenance, so its freshness cannot be "
+                "checked. Re-fetch it from the database and re-apply your change."
+            )
+        if fresh.created_event_id > snapshot:
+            raise AuditTrailError(
+                f"Snapshot is stale: loaded at event {snapshot}, "
+                f"anchor now at event {fresh.created_event_id}. "
+                "Re-read the instance and re-apply your change."
+            )
+        # A snapshot *ahead* of the database (e.g. after a rolled-back transaction) is safe to
+        # build on: event numbers are allocated in order, so any write made after this load
+        # carries a number greater than the snapshot and is caught by the check above.
+        if event.pk < fresh.created_event_id:
+            raise AuditTrailError(
+                f"Write event {event.pk} predates the current state, "
+                f"written at event {fresh.created_event_id}. "
+                "Re-run this operation in a fresh audit_trail_event() context."
+            )
+        draft = self.__dict__["_draft_state"]
+        if any(getattr(draft, name) != getattr(fresh, name) for name in self._state_field_names):
+            self._commit_update(event, fresh)
 
     def _commit_update(self, event, current):
         draft = self.__dict__["_draft_state"]
@@ -351,6 +459,21 @@ class AuditedModel(models.Model):
         self.__dict__["_state_instance"] = draft
         del self.__dict__["_draft_state"]
         self.__dict__["_snapshot_event_id"] = event.pk
+
+    def _single_active(self, rows):
+        if len(rows) != 1:
+            raise AuditTrailError(
+                f"Expected exactly one active state for {type(self).__name__} {self.pk}, found {len(rows)}."
+            )
+        return rows[0]
+
+    @staticmethod
+    def _raise_deleted_instance():
+        raise AuditTrailActionForbidden(
+            "Saving a deleted audited instance",
+            reason="it was revoked and can no longer be modified",
+            alternative="Create a new audited instance instead.",
+        )
 
     def _assert_anchor_immutable(self):
         frozen_pk = self.__dict__.get("_frozen_pk")
