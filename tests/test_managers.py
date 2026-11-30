@@ -4,8 +4,8 @@ import pytest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
-from django_audit_trail import audit_trail_event
-from tests.models import Article
+from django_audit_trail import AuditTrailError, audit_trail_event
+from tests.models import Article, IsbnArticle
 
 
 def _create(title="T", body="B", user=None):
@@ -51,6 +51,31 @@ def test_refresh_from_db_sees_actual_rows_not_the_filtered_view(alice):
 
 
 @pytest.mark.django_db
+def test_refresh_from_db_reloads_state_fields(alice):
+    article = _create(title="v1", user=alice)
+    fetched = Article.objects.get(pk=article.pk)
+    assert fetched.title == "v1"
+
+    with audit_trail_event(user=alice):
+        article.title = "v2"
+        article.save()
+    assert fetched.title == "v1"
+
+    fetched.refresh_from_db()
+    assert fetched.title == "v2"
+    assert fetched._snapshot_event_id is not None
+
+
+@pytest.mark.django_db
+def test_refresh_from_db_rejects_state_field_subsets(alice):
+    article = _create(title="T", user=alice)
+    fetched = Article.objects.get(pk=article.pk)
+    with pytest.raises(AuditTrailError, match="state fields"):
+        fetched.refresh_from_db(fields=["title"])
+    assert fetched.title == "T"
+
+
+@pytest.mark.django_db
 def test_all_objects_list_reads_cost_exactly_two_queries(alice):
     with audit_trail_event(user=alice):
         for i in range(3):
@@ -64,3 +89,24 @@ def test_all_objects_list_reads_cost_exactly_two_queries(alice):
             assert article.title.startswith("T")
             assert article.body.startswith("B")
     assert len(captured.captured_queries) == 2
+
+
+@pytest.mark.django_db
+def test_refresh_from_db_updates_anchor_snapshot(alice):
+    with audit_trail_event(user=alice):
+        article = IsbnArticle(isbn="9780000000001")
+        article.title = "T"
+        article.save()
+
+    fetched = IsbnArticle.objects.get(pk=article.pk)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE tests_isbnarticle SET isbn = %s WHERE id = %s",
+            ["9780000000002", article.pk],
+        )
+
+    fetched.refresh_from_db()
+    assert fetched.isbn == "9780000000002"
+    with audit_trail_event(user=alice):
+        fetched.title = "T2"
+        fetched.save()

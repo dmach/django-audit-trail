@@ -12,8 +12,49 @@ from django.db.models.signals import class_prepared
 from django.dispatch import receiver
 from django.utils import timezone
 
-from .context import get_audit_trail_event
+from .context import _BEFORE_FIRST_EVENT, get_audit_trail_event, get_time_travel_event
 from .exceptions import AuditTrailActionForbidden, AuditTrailError
+
+
+def _as_of(event):
+    """Rows existing at event P: created at or before P and not yet revoked.
+
+    One combined filter on purpose: chained .filter() calls could bind the
+    two predicates to different joins on a multi-valued path.
+    """
+    return Q(created_event_id__lte=event.pk) & (Q(revoked_event__isnull=True) | Q(revoked_event_id__gt=event.pk))
+
+
+def _travel_point(travel):
+    """A stable value for comparing travel points.
+
+    ``None`` means the present, ``("before-first-event",)`` means the point
+    before the first event, and ``("event", pk)`` identifies an event.
+    """
+    if travel is None:
+        return None
+    if travel is _BEFORE_FIRST_EVENT:
+        return ("before-first-event",)
+    return ("event", travel.pk)
+
+
+def _describe_travel(point):
+    if point is None:
+        return "present"
+    if point == ("before-first-event",):
+        return "before the first event"
+    return f"event {point[1]}"
+
+
+def _assert_loaded_here(instance):
+    loaded = instance.__dict__.get("_loaded_at_travel")
+    current = _travel_point(get_time_travel_event())
+    if loaded != current:
+        raise AuditTrailError(
+            f"This {type(instance).__name__} was loaded in audit context "
+            f"({_describe_travel(loaded)}) but is being accessed in "
+            f"({_describe_travel(current)}). Re-fetch the instance in the current context."
+        )
 
 
 class EventQuerySet(models.QuerySet):
@@ -114,13 +155,18 @@ class _StateField:
         if obj is None:
             # Return the descriptor itself when accessed on the class rather than an instance.
             return self
-        draft = obj.__dict__.get("_draft_state")
+        # Saved instances are bound to the context their data was loaded in.
+        if obj.pk is not None:
+            _assert_loaded_here(obj)
+        draft = obj.__dict__.get("_pending_state")
         if draft is not None:
             # Read-after-write on a dirty instance must reflect the pending value.
             return getattr(draft, self.name)
         return getattr(obj._current_state, self.name)
 
     def __set__(self, obj, value):
+        if obj.pk is not None:
+            _assert_loaded_here(obj)
         setattr(obj._draft_state, self.name, value)
 
 
@@ -245,14 +291,18 @@ class _StateQuerySet(models.QuerySet):
 
 class _AuditedBaseManager(models.Manager.from_queryset(_AuditedQuerySet)):
     def get_queryset(self):
-        # Populate the active state at fetch time. `to_attr` is mandatory:
+        travel = get_time_travel_event()
+        qs = super().get_queryset()
+        if travel is _BEFORE_FIRST_EVENT:
+            return qs.none()
+        # Populate the state at fetch time. `to_attr` is mandatory:
         # the public `states` related manager must keep returning full history.
 
         # fmt: off
-        return super().get_queryset().prefetch_related(
+        return qs.prefetch_related(
             models.Prefetch(
                 "states",
-                queryset=self.model._active_states(),
+                queryset=self.model._readable_states(),
                 to_attr="_active_states_prefetch",
             )
         )
@@ -265,11 +315,24 @@ class _StateBaseManager(models.Manager.from_queryset(_StateQuerySet)):
 
 class AuditedManager(_AuditedBaseManager):
     def get_queryset(self):
-        return super().get_queryset().filter(revoked_event__isnull=True)
+        travel = get_time_travel_event()
+        if travel is _BEFORE_FIRST_EVENT:
+            return super().get_queryset().none()  # nothing exists before the first event
+        qs = super().get_queryset()
+        if travel is None:
+            return qs.filter(revoked_event__isnull=True)
+        return qs.filter(_as_of(travel))
 
 
 class AllObjectsManager(_AuditedBaseManager):
-    pass
+    def get_queryset(self):
+        travel = get_time_travel_event()
+        if travel is _BEFORE_FIRST_EVENT:
+            return super().get_queryset().none()
+        qs = super().get_queryset()
+        if travel is None:
+            return qs
+        return qs.filter(created_event_id__lte=travel.pk)
 
 
 def _event_fk(**kwargs):
@@ -346,6 +409,17 @@ class AuditedModel(models.Model):
     def _active_states(cls):
         return cls._state_model.objects.filter(revoked_event__isnull=True)
 
+    @classmethod
+    def _readable_states(cls):
+        """State rows visible at the viewed point in time: active now, as-of under travel."""
+        travel = get_time_travel_event()
+        qs = cls._state_model.objects.all()
+        if travel is None:
+            return qs.filter(revoked_event__isnull=True)
+        if travel is _BEFORE_FIRST_EVENT:
+            return qs.none()
+        return qs.filter(_as_of(travel))
+
     @property
     def _current_state(self):
         state = self.__dict__.get("_state_instance")
@@ -354,7 +428,7 @@ class AuditedModel(models.Model):
                 return self._draft_state
             prefetched = self.__dict__.get("_active_states_prefetch")
             if prefetched is None:
-                prefetched = list(self._active_states().filter(anchor=self))
+                prefetched = list(self._readable_states().filter(anchor=self))
             state = self._single_active(prefetched)
             self.__dict__["_state_instance"] = state
             # Store the event id this data was read at.
@@ -364,7 +438,7 @@ class AuditedModel(models.Model):
 
     @property
     def _draft_state(self):
-        draft = self.__dict__.get("_draft_state")
+        draft = self.__dict__.get("_pending_state")
         if draft is None:
             draft = self._state_model(anchor=self)
             if self.pk is not None:
@@ -372,7 +446,7 @@ class AuditedModel(models.Model):
                 current = self._current_state
                 for name in self._state_field_names:
                     setattr(draft, name, getattr(current, name))
-            self.__dict__["_draft_state"] = draft
+            self.__dict__["_pending_state"] = draft
         return draft
 
     @classmethod
@@ -382,7 +456,38 @@ class AuditedModel(models.Model):
         instance.__dict__["_frozen_pk"] = instance.pk
         instance.__dict__["_frozen_created_event_id"] = instance.created_event_id
         instance.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(instance)
+        # Bind the instance to the context its data was loaded in.
+        instance.__dict__["_loaded_at_travel"] = _travel_point(get_time_travel_event())
         return instance
+
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        """Refresh anchor columns and discard every cached audit value.
+
+        Django only refreshes concrete model fields; state values live in
+        descriptors backed by a cached state row. Without this override a
+        refresh would leave stale state values (and a stale snapshot) behind.
+        """
+        state_names = set(getattr(self, "_state_field_names", ()))
+        if fields is not None and set(fields) & state_names:
+            requested = ", ".join(sorted(set(fields) & state_names))
+            raise AuditTrailError(
+                "refresh_from_db() cannot refresh state fields directly "
+                f"({requested}); state values live in the versioned history. "
+                "Re-fetch the instance instead."
+            )
+        super().refresh_from_db(using=using, fields=fields, **kwargs)
+        for key in (
+            "_state_instance",
+            "_pending_state",
+            "_snapshot_event_id",
+            "_loaded_at_travel",
+            "_active_states_prefetch",
+        ):
+            self.__dict__.pop(key, None)
+        self.__dict__["_frozen_pk"] = self.pk
+        self.__dict__["_frozen_created_event_id"] = self.created_event_id
+        self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
+        self.__dict__["_loaded_at_travel"] = _travel_point(get_time_travel_event())
 
     def _validate_write_options(self, method, args, kwargs, *, allow_force_insert=False):
         if args:
@@ -438,13 +543,19 @@ class AuditedModel(models.Model):
             )
 
     def save(self, *args, **kwargs):
+        if get_time_travel_event() is not None:
+            raise AuditTrailError(
+                "Audited instances cannot be modified while viewing a past point in time. "
+                "Exit the 'audit_trail_time_travel()' context first."
+            )
+        _assert_loaded_here(self)
         self._validate_write_options("save", args, kwargs, allow_force_insert=self.pk is None)
         if self.pk is not None:
             self._assert_anchor_immutable()
             if self.revoked_event_id is not None:
                 self._raise_deleted_instance()
             event = get_audit_trail_event()
-            if self.__dict__.get("_draft_state") is not None:
+            if self.__dict__.get("_pending_state") is not None:
                 # Always lock and re-check: a locally equal draft can still be stale.
                 self._commit_update_checked(event)
             return
@@ -478,7 +589,7 @@ class AuditedModel(models.Model):
         # Bypass the companion's public write guards: this is the audited write itself.
         models.Model.save_base(draft, force_insert=True)
         self.__dict__["_state_instance"] = draft
-        del self.__dict__["_draft_state"]
+        del self.__dict__["_pending_state"]
         self.__dict__["_snapshot_event_id"] = event.pk
 
     def delete(self, *args, **kwargs):
@@ -488,6 +599,12 @@ class AuditedModel(models.Model):
         no ``pre_delete``/``post_delete`` signals, performs no cascade, and
         leaves the state history untouched.
         """
+        if get_time_travel_event() is not None:
+            raise AuditTrailError(
+                "Audited instances cannot be deleted while viewing a past point in time. "
+                "Exit the 'audit_trail_time_travel()' context first."
+            )
+        _assert_loaded_here(self)
         self._validate_write_options("delete", args, kwargs)
         if self.pk is None:
             raise AuditTrailError("Cannot delete an unsaved object.")
@@ -549,19 +666,21 @@ class AuditedModel(models.Model):
                 f"written at event {fresh.created_event_id}. "
                 "Re-run this operation in a fresh audit_trail_event() context."
             )
-        draft = self.__dict__["_draft_state"]
+        draft = self.__dict__["_pending_state"]
         if any(getattr(draft, name) != getattr(fresh, name) for name in self._state_field_names):
             self._commit_update(event, fresh)
 
     def _commit_update(self, event, current):
-        draft = self.__dict__["_draft_state"]
+        draft = self.__dict__["_pending_state"]
         current.revoked_event = event
         models.Model.save_base(current, update_fields=["revoked_event"])
         draft.created_event = event
         models.Model.save_base(draft, force_insert=True)
         self.__dict__["_state_instance"] = draft
-        del self.__dict__["_draft_state"]
+        del self.__dict__["_pending_state"]
         self.__dict__["_snapshot_event_id"] = event.pk
+        # The committed data is current: mark this instance as seen in the present.
+        self.__dict__["_loaded_at_travel"] = None
 
     def _single_active(self, rows):
         if len(rows) != 1:
@@ -643,6 +762,7 @@ def _split_audited_model(sender, **kwargs):
         "_state_field_names",
         "_state_instance",
         "_draft_state",
+        "_pending_state",
         "_current_state",
         "_snapshot_event_id",
         "_loaded_at_travel",
