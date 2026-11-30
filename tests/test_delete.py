@@ -105,7 +105,6 @@ def test_history_stays_readable_after_delete(alice):
 
 
 @pytest.mark.django_db
-@pytest.mark.xfail(strict=True, reason="queryset-level delete blocking not implemented yet")
 def test_queryset_delete_is_forbidden(alice):
     article = _create(user=alice)
     with pytest.raises(AuditTrailActionForbidden, match="queryset"):

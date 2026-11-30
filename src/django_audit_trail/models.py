@@ -144,7 +144,106 @@ def _forbid_state_write(action):
     return _raise
 
 
-class _AuditedBaseManager(models.Manager):
+class _AuditedQuerySet(models.QuerySet):
+    """Guard: bulk writes and partial rows bypass the audit trail."""
+
+    def update(self, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Updating audited instances via the queryset API",
+            reason="queryset updates skip the audit trail's event and history rules",
+            alternative="Fetch each instance and call .save() inside an audit_trail_event() context.",
+        )
+
+    def delete(self):
+        raise AuditTrailActionForbidden(
+            "Deleting audited instances via the queryset API",
+            reason="queryset deletes remove anchor rows without recording a revocation event",
+            alternative="Call .delete() on each instance inside an audit_trail_event() context.",
+        )
+
+    def bulk_create(self, objs, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Creating audited instances via bulk_create()",
+            reason="bulk_create skips the audit trail's event and history rules",
+            alternative="Create each instance with .save() inside an audit_trail_event() context.",
+        )
+
+    def bulk_update(self, objs, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Updating audited instances via bulk_update()",
+            reason="bulk_update skips the audit trail's event and history rules",
+            alternative="Update each instance with .save() inside an audit_trail_event() context.",
+        )
+
+    def defer(self, *fields):
+        raise AuditTrailActionForbidden(
+            "Deferring fields of audited instances",
+            reason="partial rows are not supported with the split anchor/state schema",
+            alternative="Query full rows instead.",
+        )
+
+    def only(self, *fields):
+        raise AuditTrailActionForbidden(
+            "Loading only some fields of audited instances",
+            reason="partial rows are not supported with the split anchor/state schema",
+            alternative="Query full rows instead.",
+        )
+
+    def values(self, *fields, **expressions):
+        raise AuditTrailActionForbidden(
+            "Reading audited instances via values()",
+            reason="the split anchor/state schema cannot project state fields onto anchor columns",
+            alternative="Query full instances and read their fields.",
+        )
+
+    def values_list(self, *fields, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Reading audited instances via values_list()",
+            reason="the split anchor/state schema cannot project state fields onto anchor columns",
+            alternative="Query full instances and read their fields.",
+        )
+
+    def raw(self, raw_query, params=(), translations=None, using=None):
+        raise AuditTrailActionForbidden(
+            "Reading audited instances via raw()",
+            reason="raw queries bypass the anchor/state split and the audit context binding",
+            alternative="Use the ORM on full instances; raw SQL remains an unsupported escape hatch.",
+        )
+
+
+class _StateQuerySet(models.QuerySet):
+    """Guard: state rows hold the append-only audit history."""
+
+    def update(self, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Updating state rows via the queryset API",
+            reason="it would rewrite the audit history",
+            alternative="The audit history is append-only; there is no supported mutation path.",
+        )
+
+    def delete(self):
+        raise AuditTrailActionForbidden(
+            "Deleting state rows via the queryset API",
+            reason="it would destroy the audit history",
+            alternative="The audit history is append-only; there is no supported mutation path.",
+        )
+
+    def bulk_create(self, objs, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Creating state rows via bulk_create()",
+            reason="state rows are written only by the audit trail itself",
+            alternative="Create the audited instance with .save() inside an audit_trail_event() context.",
+        )
+
+    def bulk_update(self, objs, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            "Updating state rows via bulk_update()",
+            reason="it would rewrite the audit history",
+            alternative="The audit history is append-only; there is no supported mutation path.",
+        )
+
+
+class _AuditedBaseManager(models.Manager.from_queryset(_AuditedQuerySet)):
     def get_queryset(self):
         # Populate the active state at fetch time. `to_attr` is mandatory:
         # the public `states` related manager must keep returning full history.
@@ -158,6 +257,10 @@ class _AuditedBaseManager(models.Manager):
             )
         )
         # fmt: on
+
+
+class _StateBaseManager(models.Manager.from_queryset(_StateQuerySet)):
+    pass
 
 
 class AuditedManager(_AuditedBaseManager):
@@ -573,6 +676,7 @@ def _split_audited_model(sender, **kwargs):
             "created_event": _event_fk(),
             "revoked_event": _event_fk(null=True, blank=True),
             **state_fields,
+            "objects": _StateBaseManager(),
             "save": _forbid_state_write("Saving a state row directly"),
             "save_base": _forbid_state_write("Saving a state row via save_base()"),
             "delete": _forbid_state_write("Deleting a state row directly"),
