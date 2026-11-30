@@ -144,7 +144,7 @@ def _forbid_state_write(action):
     return _raise
 
 
-class AuditedManager(models.Manager):
+class _AuditedBaseManager(models.Manager):
     def get_queryset(self):
         # Populate the active state at fetch time. `to_attr` is mandatory:
         # the public `states` related manager must keep returning full history.
@@ -158,6 +158,15 @@ class AuditedManager(models.Manager):
             )
         )
         # fmt: on
+
+
+class AuditedManager(_AuditedBaseManager):
+    def get_queryset(self):
+        return super().get_queryset().filter(revoked_event__isnull=True)
+
+
+class AllObjectsManager(_AuditedBaseManager):
+    pass
 
 
 def _event_fk(**kwargs):
@@ -175,9 +184,12 @@ class AuditedModel(models.Model):
     revoked_event = _event_fk(null=True, blank=True)
 
     objects = AuditedManager()
+    all_objects = AllObjectsManager()
 
     class Meta:
         abstract = True
+        # Django internals (e.g. refresh_from_db) must see actual rows, not the filtered view.
+        base_manager_name = "all_objects"
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

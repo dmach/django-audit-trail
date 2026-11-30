@@ -22,7 +22,7 @@ def test_delete_revokes_only_the_anchor(alice):
     article = _create(user=alice)
     with audit_trail_event(user=alice) as event:
         article.delete()
-    fresh = Article.objects.get(pk=article.pk)
+    fresh = Article.all_objects.get(pk=article.pk)
     assert fresh.revoked_event_id == event.pk
     assert ArticleState.objects.count() == 1
     assert ArticleState.objects.get().revoked_event_id is None
@@ -38,7 +38,7 @@ def test_double_delete_is_idempotent_and_writes_nothing(alice):
             result = article.delete()
     assert result == (0, {})
     assert captured.captured_queries == []
-    fresh = Article.objects.get(pk=article.pk)
+    fresh = Article.all_objects.get(pk=article.pk)
     assert fresh.revoked_event_id == first.pk
 
 
@@ -97,7 +97,7 @@ def test_history_stays_readable_after_delete(alice):
         article.save()
     with audit_trail_event(user=alice):
         article.delete()
-    fresh = Article.objects.get(pk=article.pk)
+    fresh = Article.all_objects.get(pk=article.pk)
     assert (fresh.title, fresh.body) == ("T2", "B")
     rows = list(fresh.states.order_by("created_event_id"))
     assert [row.title for row in rows] == ["T", "T2"]
