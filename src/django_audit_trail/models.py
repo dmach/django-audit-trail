@@ -114,10 +114,34 @@ class _StateField:
         if obj is None:
             # Return the descriptor itself when accessed on the class rather than an instance.
             return self
+        draft = obj.__dict__.get("_draft_state")
+        if draft is not None:
+            # Read-after-write on a dirty instance must reflect the pending value.
+            return getattr(draft, self.name)
         return getattr(obj._current_state, self.name)
 
     def __set__(self, obj, value):
         setattr(obj._draft_state, self.name, value)
+
+
+def _forbid_state_write(action):
+    """Block public writes to a generated state model.
+
+    State rows hold the append-only history and are written only by the audit
+    trail itself (through the internal ``save_base`` call in ``AuditedModel``).
+    Public ``save()``/``save_base()``/``delete()`` on a state row must raise.
+    """
+
+    def _raise(self, *args, **kwargs):
+        raise AuditTrailActionForbidden(
+            action,
+            reason="state rows are written only by the audit trail itself",
+            alternative=(
+                "Mutate the audited instance with .save() or .delete() inside an audit_trail_event() context."
+            ),
+        )
+
+    return _raise
 
 
 class AuditedManager(models.Manager):
@@ -222,6 +246,9 @@ class AuditedModel(models.Model):
                 )
             state = prefetched[0]
             self.__dict__["_state_instance"] = state
+            # Store the event id this data was read at.
+            # If the object changed since, save() refuses instead of overwriting the newer values.
+            self.__dict__["_snapshot_event_id"] = state.created_event_id
         return state
 
     @property
@@ -229,6 +256,11 @@ class AuditedModel(models.Model):
         draft = self.__dict__.get("_draft_state")
         if draft is None:
             draft = self._state_model(anchor=self)
+            if self.pk is not None:
+                # A draft starts as a full copy of the active state, so untouched fields carry over.
+                current = self._current_state
+                for name in self._state_field_names:
+                    setattr(draft, name, getattr(current, name))
             self.__dict__["_draft_state"] = draft
         return draft
 
@@ -244,7 +276,13 @@ class AuditedModel(models.Model):
     def save(self, *args, **kwargs):
         if self.pk is not None:
             self._assert_anchor_immutable()
-            raise AuditTrailError("Updating audited models is not implemented yet.")
+            event = get_audit_trail_event()
+            draft = self.__dict__.get("_draft_state")
+            if draft is not None:
+                current = self._current_state
+                if any(getattr(draft, name) != getattr(current, name) for name in self._state_field_names):
+                    self._commit_update(event, current)
+            return
         if self.created_event_id is not None:
             raise AuditTrailActionForbidden(
                 "Pre-assigning the creation event of an audited instance",
@@ -257,11 +295,26 @@ class AuditedModel(models.Model):
         super().save(*args, **kwargs)
         draft = self._draft_state
         draft.created_event = event
-        draft.save(force_insert=True)
+        # The draft may have been built before the anchor had a primary key.
+        draft.anchor_id = self.pk
+        # Bypass the companion's public write guards: this is the audited write itself.
+        models.Model.save_base(draft, force_insert=True)
         self.__dict__["_state_instance"] = draft
+        del self.__dict__["_draft_state"]
+        self.__dict__["_snapshot_event_id"] = event.pk
         self.__dict__["_frozen_pk"] = self.pk
         self.__dict__["_frozen_created_event_id"] = self.created_event_id
         self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
+
+    def _commit_update(self, event, current):
+        draft = self.__dict__["_draft_state"]
+        current.revoked_event = event
+        models.Model.save_base(current, update_fields=["revoked_event"])
+        draft.created_event = event
+        models.Model.save_base(draft, force_insert=True)
+        self.__dict__["_state_instance"] = draft
+        del self.__dict__["_draft_state"]
+        self.__dict__["_snapshot_event_id"] = event.pk
 
     def _assert_anchor_immutable(self):
         frozen_pk = self.__dict__.get("_frozen_pk")
@@ -361,6 +414,9 @@ def _split_audited_model(sender, **kwargs):
             "created_event": _event_fk(),
             "revoked_event": _event_fk(null=True, blank=True),
             **state_fields,
+            "save": _forbid_state_write("Saving a state row directly"),
+            "save_base": _forbid_state_write("Saving a state row via save_base()"),
+            "delete": _forbid_state_write("Deleting a state row directly"),
             "Meta": type(
                 "Meta",
                 (),
@@ -378,6 +434,8 @@ def _split_audited_model(sender, **kwargs):
         },
     )
     sender._state_model = state_model
+    # Shared by draft materialization and no-op detection.
+    sender._state_field_names = tuple(state_fields)
 
     # Create accessors to the state fields in the anchor model.
     for name in state_fields:
