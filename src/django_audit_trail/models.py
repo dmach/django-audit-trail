@@ -6,10 +6,14 @@ use the lazy ``__getattr__`` exported by the package instead.
 
 from django.conf import settings
 from django.db import models
+from django.db.backends.utils import names_digest
 from django.db.models import Q
+from django.db.models.signals import class_prepared
+from django.dispatch import receiver
 from django.utils import timezone
 
-from .exceptions import AuditTrailActionForbidden
+from .context import get_audit_trail_event
+from .exceptions import AuditTrailActionForbidden, AuditTrailError
 
 
 class EventQuerySet(models.QuerySet):
@@ -91,3 +95,296 @@ class Event(models.Model):
     def __str__(self):
         # Uses user_id (raw PK) so str() never triggers a user query.
         return f"Event {self.id} at {self.timestamp} by user:{self.user_id}"
+
+
+def _snapshot_anchor_values(instance):
+    """Snapshot non-versioned anchor fields of an audited instance."""
+    return {
+        field.attname: getattr(instance, field.attname)
+        for field in instance._meta.local_fields
+        if not field.primary_key and field.attname not in {"created_event_id", "revoked_event_id"}
+    }
+
+
+class _StateField:
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            # Return the descriptor itself when accessed on the class rather than an instance.
+            return self
+        return getattr(obj._current_state, self.name)
+
+    def __set__(self, obj, value):
+        setattr(obj._draft_state, self.name, value)
+
+
+class AuditedManager(models.Manager):
+    def get_queryset(self):
+        # Populate the active state at fetch time. `to_attr` is mandatory:
+        # the public `states` related manager must keep returning full history.
+
+        # fmt: off
+        return super().get_queryset().prefetch_related(
+            models.Prefetch(
+                "states",
+                queryset=self.model._active_states(),
+                to_attr="_active_states_prefetch",
+            )
+        )
+        # fmt: on
+
+
+def _event_fk(**kwargs):
+    return models.ForeignKey(Event, on_delete=models.PROTECT, related_name="+", **kwargs)
+
+
+class AuditedModel(models.Model):
+    """An audited model: an immutable anchor row plus versioned State rows.
+
+    Fields declared in the nested `State` class are proxied onto the anchor
+    instance; the generated `<Name>State` companion model holds the history.
+    """
+
+    created_event = _event_fk()
+    revoked_event = _event_fk(null=True, blank=True)
+
+    objects = AuditedManager()
+
+    class Meta:
+        abstract = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+        state_cls = vars(cls).get("State")
+        if state_cls is None:
+            return
+
+        if not isinstance(state_cls, type):
+            raise TypeError(f"{cls.__name__}.State must be a class.")
+
+        if "Meta" in vars(state_cls):
+            raise TypeError(
+                f"{cls.__name__}.State must not declare Meta: state rows are versioned copies, "
+                "so per-model uniqueness or ordering options are not supported."
+            )
+
+        inherited = [
+            name
+            for base in state_cls.__mro__[1:]
+            for name, field in vars(base).items()
+            if isinstance(field, models.Field)
+        ]
+        if inherited:
+            raise TypeError(
+                f"{cls.__name__}.State must declare its fields directly; inherited State fields "
+                f"are not supported: {', '.join(sorted(inherited))}."
+            )
+
+        state_fields = {name: field for name, field in vars(state_cls).items() if isinstance(field, models.Field)}
+        if not state_fields:
+            raise TypeError(f"{cls.__name__}.State must define at least one model field.")
+
+        for name, field in state_fields.items():
+            if field.primary_key:
+                raise TypeError(
+                    f"{cls.__name__}.State field '{name}' must not be a primary key; "
+                    "the companion model owns the row identity."
+                )
+            if field.is_relation:
+                raise TypeError(
+                    f"{cls.__name__}.State field '{name}' must be a concrete value field, not a relation; "
+                    "relations on audited models are not supported. Use a non-audited side model instead."
+                )
+
+        # The split itself is finalized by the class_prepared receiver below:
+        # the companion's anchor FK needs cls._meta, which ModelBase installs only after __init_subclass__ returns.
+        cls._state_spec = state_fields
+
+    @classmethod
+    def _active_states(cls):
+        return cls._state_model.objects.filter(revoked_event__isnull=True)
+
+    @property
+    def _current_state(self):
+        state = self.__dict__.get("_state_instance")
+        if state is None:
+            if self.pk is None:
+                return self._draft_state
+            prefetched = self.__dict__.get("_active_states_prefetch")
+            if prefetched is None:
+                prefetched = list(self._active_states().filter(anchor=self))
+            if len(prefetched) != 1:
+                raise AuditTrailError(
+                    f"Expected exactly one active state for {type(self).__name__} {self.pk}, found {len(prefetched)}."
+                )
+            state = prefetched[0]
+            self.__dict__["_state_instance"] = state
+        return state
+
+    @property
+    def _draft_state(self):
+        draft = self.__dict__.get("_draft_state")
+        if draft is None:
+            draft = self._state_model(anchor=self)
+            self.__dict__["_draft_state"] = draft
+        return draft
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        # Snapshot anchor identity (primary key and creation event) so save() can reject tampering.
+        instance.__dict__["_frozen_pk"] = instance.pk
+        instance.__dict__["_frozen_created_event_id"] = instance.created_event_id
+        instance.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(instance)
+        return instance
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            self._assert_anchor_immutable()
+            raise AuditTrailError("Updating audited models is not implemented yet.")
+        if self.created_event_id is not None:
+            raise AuditTrailActionForbidden(
+                "Pre-assigning the creation event of an audited instance",
+                reason="the creation event is assigned by the audit trail to keep the history honest",
+                alternative="Leave created_event unset and save inside an audit_trail_event() context.",
+            )
+        event = get_audit_trail_event()
+        self.created_event = event
+        kwargs["force_insert"] = True
+        super().save(*args, **kwargs)
+        draft = self._draft_state
+        draft.created_event = event
+        draft.save(force_insert=True)
+        self.__dict__["_state_instance"] = draft
+        self.__dict__["_frozen_pk"] = self.pk
+        self.__dict__["_frozen_created_event_id"] = self.created_event_id
+        self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
+
+    def _assert_anchor_immutable(self):
+        frozen_pk = self.__dict__.get("_frozen_pk")
+        frozen_event_id = self.__dict__.get("_frozen_created_event_id")
+        if self.pk != frozen_pk or self.created_event_id != frozen_event_id:
+            raise AuditTrailActionForbidden(
+                "Modifying the primary key or creation event of an existing audited instance",
+                reason="anchor identity is immutable after creation",
+                alternative="Create a new audited instance instead.",
+            )
+
+        if not hasattr(self, "_state_model"):
+            # Anchor-only rows are rejected as a whole by save(); keep that error.
+            return
+
+        frozen_anchor = self.__dict__.get("_frozen_anchor_values", {})
+        current_anchor = _snapshot_anchor_values(self)
+        if current_anchor != frozen_anchor:
+            changed = sorted(
+                name
+                for name in set(current_anchor) | set(frozen_anchor)
+                if current_anchor.get(name) != frozen_anchor.get(name)
+            )
+            raise AuditTrailActionForbidden(
+                f"Modifying anchor field(s) {', '.join(changed)} of an existing audited instance",
+                reason="anchor fields are immutable after creation",
+                alternative="Create a new audited instance instead.",
+            )
+
+
+def _one_active_state_constraint_name(app_label, model_name):
+    """Return a readable one-active-state constraint name within PostgreSQL's identifier limit."""
+    max_len = 63
+    suffix = "_active_uniq"
+    full_name = f"{app_label}_{model_name}"
+    if len(full_name) + len(suffix) <= max_len:
+        return f"{full_name}{suffix}"
+
+    digest = names_digest(full_name, length=4)
+    prefix = full_name[: max_len - len(suffix) - len(digest) - 1]
+    return f"{prefix}_{digest}{suffix}"
+
+
+@receiver(class_prepared)
+def _split_audited_model(sender, **kwargs):
+    state_fields = vars(sender).get("_state_spec")
+    if state_fields is None:
+        return
+
+    meta = sender._meta
+
+    anchor_names = {"id", "anchor", "created_event", "revoked_event", "states"}
+    # Local field lists: get_fields() needs the app registry, which is not ready while models are being imported.
+    anchor_names.update(field.name for field in (*meta.local_fields, *meta.local_many_to_many, *meta.private_fields))
+    reserved_names = {
+        "objects",
+        "all_objects",
+        "save",
+        "save_base",
+        "delete",
+        "refresh_from_db",
+        "pk",
+        "_state_model",
+        "_state_field_names",
+        "_state_instance",
+        "_draft_state",
+        "_current_state",
+        "_snapshot_event_id",
+        "_loaded_at_travel",
+        "_active_states_prefetch",
+        "_frozen_pk",
+        "_frozen_created_event_id",
+        "_frozen_anchor_values",
+    }
+    reserved_names.update(dir(models.Model))
+
+    for name in state_fields:
+        if name in anchor_names:
+            raise TypeError(
+                f"{sender.__name__}.State field '{name}' clashes with anchor field '{name}'. "
+                "Rename the state field or the anchor field."
+            )
+        if name.startswith("_") or name in reserved_names or hasattr(sender, name):
+            raise TypeError(
+                f"{sender.__name__}.State field '{name}' clashes with an existing anchor attribute. "
+                "Rename the state field."
+            )
+
+    constraint_name = _one_active_state_constraint_name(meta.app_label, meta.model_name)
+
+    state_model = type(
+        f"{sender.__name__}State",
+        (models.Model,),
+        {
+            "__module__": sender.__module__,
+            "anchor": models.ForeignKey(sender, on_delete=models.PROTECT, related_name="states"),
+            "created_event": _event_fk(),
+            "revoked_event": _event_fk(null=True, blank=True),
+            **state_fields,
+            "Meta": type(
+                "Meta",
+                (),
+                {
+                    "app_label": meta.app_label,
+                    "constraints": [
+                        models.UniqueConstraint(
+                            fields=["anchor"],
+                            condition=models.Q(revoked_event__isnull=True),
+                            name=constraint_name,
+                        )
+                    ],
+                },
+            ),
+        },
+    )
+    sender._state_model = state_model
+
+    # Create accessors to the state fields in the anchor model.
+    for name in state_fields:
+        setattr(sender, name, _StateField(name))
+
+    # Keep the declared State class as a harmless namespace for introspection.
+    # The generated companion model (sender._state_model) owns the actual fields.
+
+    # Delete _state_spec, it only holds temporary state for this function.
+    delattr(sender, "_state_spec")
