@@ -192,6 +192,26 @@ def test_list_read_costs_two_queries_under_travel(alice, bob):
     assert len(captured.captured_queries) == 2
 
 
+@pytest.mark.django_db
+def test_queryset_built_inside_travel_cannot_be_evaluated_outside(alice):
+    _, events = _setup(alice)
+    with audit_trail_time_travel(events["title"]):
+        queryset = Article.objects.all()
+    with pytest.raises(AuditTrailError, match="different audit context"):
+        list(queryset)
+    with pytest.raises(AuditTrailError, match="different audit context"):
+        queryset.count()
+
+
+@pytest.mark.django_db
+def test_queryset_built_outside_cannot_be_evaluated_inside_travel(alice):
+    _, events = _setup(alice)
+    queryset = Article.objects.all()
+    with audit_trail_time_travel(events["title"]):
+        with pytest.raises(AuditTrailError, match="different audit context"):
+            list(queryset)
+
+
 def test_time_travel_rejects_a_naive_datetime():
     with pytest.raises(AuditTrailError, match="timezone-aware"):
         with audit_trail_time_travel(datetime.now()):

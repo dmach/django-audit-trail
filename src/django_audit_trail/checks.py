@@ -124,3 +124,31 @@ def check_no_concrete_audited_subclasses(app_configs=None, **kwargs):
                     )
                 )
     return errors
+
+
+@checks.register(checks.Tags.models)
+def check_m2m_through_models_are_audited(app_configs=None, **kwargs):
+    """audit.E003: M2Ms touching audited models must use an audited through model."""
+    errors = []
+    for app_config in app_configs or apps.get_app_configs():
+        for model in app_config.get_models():
+            for field in model._meta.local_many_to_many:
+                target = field.remote_field.model
+                touches_audited = issubclass(model, AuditedModel) or (
+                    not target._meta.proxy and issubclass(target, AuditedModel)
+                )
+                if not touches_audited:
+                    continue
+                through = field.remote_field.through
+                if not issubclass(through, AuditedModel):
+                    errors.append(
+                        checks.Error(
+                            f"'{model.__name__}.{field.name}' touches audited models but its through "
+                            f"model '{through.__name__}' does not inherit from AuditedModel: an "
+                            "auto-generated or non-audited through table cannot record link creation "
+                            "and removal events. An explicit audited through model is required.",
+                            obj=model,
+                            id="audit.E003",
+                        )
+                    )
+    return errors

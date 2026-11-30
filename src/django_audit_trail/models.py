@@ -4,25 +4,48 @@ Models must not be imported before the app registry is ready;
 use the lazy ``__getattr__`` exported by the package instead.
 """
 
+from contextvars import ContextVar
+
 from django.conf import settings
 from django.db import DEFAULT_DB_ALIAS, models
 from django.db.backends.utils import names_digest
 from django.db.models import Q
+from django.db.models.fields.related_descriptors import ManyToManyDescriptor
 from django.db.models.signals import class_prepared
 from django.dispatch import receiver
 from django.utils import timezone
+from django.utils.functional import cached_property
 
 from .context import _BEFORE_FIRST_EVENT, get_audit_trail_event, get_time_travel_event
 from .exceptions import AuditTrailActionForbidden, AuditTrailError
 
 
-def _as_of(event):
-    """Rows existing at event P: created at or before P and not yet revoked.
+def _as_of(event, prefix=""):
+    """Rows visible at event P: created at or before P and not yet revoked.
 
-    One combined filter on purpose: chained .filter() calls could bind the
-    two predicates to different joins on a multi-valued path.
+    One combined filter on purpose: chained .filter() calls on a repeated
+    relation can bind the predicates to different joins, so the result can be
+    wrong (for example, a revoked link can appear active). ``prefix`` applies
+    the same filter through a relation path, for example "tags__".
     """
-    return Q(created_event_id__lte=event.pk) & (Q(revoked_event__isnull=True) | Q(revoked_event_id__gt=event.pk))
+    return Q(**{f"{prefix}created_event_id__lte": event.pk}) & (
+        Q(**{f"{prefix}revoked_event__isnull": True}) | Q(**{f"{prefix}revoked_event_id__gt": event.pk})
+    )
+
+
+def _visible_at(queryset, travel, prefix=""):
+    """Apply the shared visibility rule (see _as_of) to anchors, states and links."""
+    if travel is _BEFORE_FIRST_EVENT:
+        return queryset.none()
+    if travel is None:
+        return queryset.filter(**{f"{prefix}revoked_event__isnull": True})
+    return queryset.filter(_as_of(travel, prefix=prefix))
+
+
+# Set while a queryset is fetching rows, so from_db() binds instances to the
+# queryset's captured point rather than to whatever context evaluates it.
+_NOT_LOADING = object()
+_loading_travel = ContextVar("django_audit_trail_loading_travel", default=_NOT_LOADING)
 
 
 def _travel_point(travel):
@@ -191,7 +214,57 @@ def _forbid_state_write(action):
 
 
 class _AuditedQuerySet(models.QuerySet):
-    """Guard: bulk writes and partial rows bypass the audit trail."""
+    """Block bulk writes and partial rows that would bypass the audit trail.
+
+    The queryset also remembers the travel point it was built at. If it is
+    evaluated in a different point in time, it raises instead of silently mixing
+    past and present data.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._audit_travel_point = _travel_point(get_time_travel_event())
+
+    def _clone(self):
+        clone = super()._clone()
+        clone._audit_travel_point = self._audit_travel_point
+        return clone
+
+    def _assert_context(self):
+        current = _travel_point(get_time_travel_event())
+        if current != self._audit_travel_point:
+            raise AuditTrailError(
+                "This queryset was built in a different audit context than the one it is "
+                "being evaluated in. Re-build the queryset inside the current context."
+            )
+
+    def _fetch_all(self):
+        self._assert_context()
+        token = _loading_travel.set(self._audit_travel_point)
+        try:
+            super()._fetch_all()
+        finally:
+            _loading_travel.reset(token)
+
+    def iterator(self, *args, **kwargs):
+        self._assert_context()
+        token = _loading_travel.set(self._audit_travel_point)
+        try:
+            yield from super().iterator(*args, **kwargs)
+        finally:
+            _loading_travel.reset(token)
+
+    def count(self):
+        self._assert_context()
+        return super().count()
+
+    def exists(self):
+        self._assert_context()
+        return super().exists()
+
+    def aggregate(self, *args, **kwargs):
+        self._assert_context()
+        return super().aggregate(*args, **kwargs)
 
     def update(self, **kwargs):
         raise AuditTrailActionForbidden(
@@ -295,6 +368,11 @@ class _AuditedBaseManager(models.Manager.from_queryset(_AuditedQuerySet)):
         qs = super().get_queryset()
         if travel is _BEFORE_FIRST_EVENT:
             return qs.none()
+
+        if not hasattr(self.model, "_state_model"):
+            # anchor-only models (e.g. audited through models) have no states
+            return qs
+
         # Populate the state at fetch time. `to_attr` is mandatory:
         # the public `states` related manager must keep returning full history.
 
@@ -315,24 +393,139 @@ class _StateBaseManager(models.Manager.from_queryset(_StateQuerySet)):
 
 class AuditedManager(_AuditedBaseManager):
     def get_queryset(self):
-        travel = get_time_travel_event()
-        if travel is _BEFORE_FIRST_EVENT:
-            return super().get_queryset().none()  # nothing exists before the first event
-        qs = super().get_queryset()
-        if travel is None:
-            return qs.filter(revoked_event__isnull=True)
-        return qs.filter(_as_of(travel))
+        return _visible_at(super().get_queryset(), get_time_travel_event())
 
 
 class AllObjectsManager(_AuditedBaseManager):
     def get_queryset(self):
         travel = get_time_travel_event()
-        if travel is _BEFORE_FIRST_EVENT:
-            return super().get_queryset().none()
         qs = super().get_queryset()
+        if travel is _BEFORE_FIRST_EVENT:
+            return qs.none()
         if travel is None:
             return qs
         return qs.filter(created_event_id__lte=travel.pk)
+
+
+class _AuditedM2MManagerMixin:
+    """Filter reads and refuse bulk mutations for audited M2M managers.
+
+    The mixin is mixed into the generated related-manager class once, so the
+    behaviour is identical whether the relation is read forward, in reverse, or
+    via prefetch.
+    """
+
+    _MUTATION_METHODS = (
+        "add",
+        "remove",
+        "clear",
+        "set",
+        "create",
+        "get_or_create",
+        "update_or_create",
+        "_add_items",
+        "_remove_items",
+        "_clear_base",
+    )
+
+    def _restricted_queryset(self, queryset):
+        if not hasattr(queryset, "filter"):
+            # get_queryset() may return an already-filtered prefetch cache.
+            return queryset
+        if not issubclass(self.through, AuditedModel):
+            # The through table carries no audit metadata; reads cannot be filtered.
+            return queryset
+        travel = get_time_travel_event()
+        if travel is _BEFORE_FIRST_EVENT:
+            return queryset.none()
+        accessor = self.target_field.remote_field.get_accessor_name()
+        if accessor is None:
+            raise AuditTrailError(
+                "This many-to-many relation's through model has no resolvable related_name on its "
+                "foreign keys, so link visibility cannot follow the audit trail. "
+                "Declare a related_name on the through model's foreign keys."
+            )
+
+        # Only count this instance's own links. Without the filter, a revoked link can
+        # slip through: a different active link to the same target also matches the
+        # "created before P and not revoked" test.
+        source = Q()
+        for (local_field, _), value in zip(self.source_field.related_fields, self.related_val):
+            source &= Q(**{f"{accessor}__{local_field.name}": value})
+        if travel is None:
+            return queryset.filter(source & Q(**{f"{accessor}__revoked_event__isnull": True}))
+        return queryset.filter(source & _as_of(travel, prefix=f"{accessor}__"))
+
+    def get_queryset(self):
+        return self._restricted_queryset(super().get_queryset())
+
+    def get_prefetch_querysets(self, instances, querysets=None):
+        result = super().get_prefetch_querysets(instances, querysets=querysets)
+        return (self._restricted_queryset(result[0]), *result[1:])
+
+    def _raise_mutation(self, method_name):
+        through = self.through
+        if issubclass(through, AuditedModel):
+            raise AuditTrailActionForbidden(
+                f"Calling .{method_name}() on an audited many-to-many relation",
+                reason="Django mutates the through table in bulk, outside the audited write path",
+                alternative=(
+                    f"Manage the {through._meta.object_name} through-model instances explicitly inside an "
+                    "'audit_trail_event' context: create them to add links, soft-delete them to remove links."
+                ),
+            )
+        raise AuditTrailActionForbidden(
+            f"Calling .{method_name}() on a many-to-many relation of audited model '{type(self.instance).__name__}'",
+            reason=(
+                "its through table is not audited, so link creation and removal cannot be recorded in the audit trail"
+            ),
+            alternative="Declare an explicit through model that inherits from AuditedModel (system check audit.E003 names this rule).",
+        )
+
+    def add(self, *args, **kwargs):
+        self._raise_mutation("add")
+
+    def remove(self, *args, **kwargs):
+        self._raise_mutation("remove")
+
+    def clear(self, *args, **kwargs):
+        self._raise_mutation("clear")
+
+    def set(self, *args, **kwargs):
+        self._raise_mutation("set")
+
+    def create(self, *args, **kwargs):
+        self._raise_mutation("create")
+
+    def get_or_create(self, *args, **kwargs):
+        self._raise_mutation("get_or_create")
+
+    def update_or_create(self, *args, **kwargs):
+        self._raise_mutation("update_or_create")
+
+    def _add_items(self, *args, **kwargs):
+        self._raise_mutation("_add_items")
+
+    def _remove_items(self, *args, **kwargs):
+        self._raise_mutation("_remove_items")
+
+    def _clear_base(self, *args, **kwargs):
+        self._raise_mutation("_clear_base")
+
+
+class _AuditedM2MDescriptor(ManyToManyDescriptor):
+    """M2M accessor for audited models: link visibility follows the audit trail, bulk mutations are refused."""
+
+    @cached_property
+    def related_manager_cls(self):
+        base = super().related_manager_cls
+        return type(f"Audited{base.__name__}", (_AuditedM2MManagerMixin, base), {})
+
+    def __get__(self, instance, owner=None):
+        result = super().__get__(instance, owner)
+        if instance is not None and isinstance(instance, AuditedModel):
+            _assert_loaded_here(instance)
+        return result
 
 
 def _event_fk(**kwargs):
@@ -411,14 +604,9 @@ class AuditedModel(models.Model):
 
     @classmethod
     def _readable_states(cls):
-        """State rows visible at the viewed point in time: active now, as-of under travel."""
-        travel = get_time_travel_event()
-        qs = cls._state_model.objects.all()
-        if travel is None:
-            return qs.filter(revoked_event__isnull=True)
-        if travel is _BEFORE_FIRST_EVENT:
-            return qs.none()
-        return qs.filter(_as_of(travel))
+        """State rows visible at the current view: the active rows now, or the rows
+        that were active at the travelled-to point."""
+        return _visible_at(cls._state_model.objects.all(), get_time_travel_event())
 
     @property
     def _current_state(self):
@@ -456,8 +644,11 @@ class AuditedModel(models.Model):
         instance.__dict__["_frozen_pk"] = instance.pk
         instance.__dict__["_frozen_created_event_id"] = instance.created_event_id
         instance.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(instance)
-        # Bind the instance to the context its data was loaded in.
-        instance.__dict__["_loaded_at_travel"] = _travel_point(get_time_travel_event())
+        # Bind the instance to the context its queryset was built in, not the context that happens to evaluate it.
+        loaded = _loading_travel.get()
+        if loaded is _NOT_LOADING:
+            loaded = _travel_point(get_time_travel_event())
+        instance.__dict__["_loaded_at_travel"] = loaded
         return instance
 
     def refresh_from_db(self, using=None, fields=None, **kwargs):
@@ -555,6 +746,12 @@ class AuditedModel(models.Model):
             if self.revoked_event_id is not None:
                 self._raise_deleted_instance()
             event = get_audit_trail_event()
+            if not hasattr(self, "_state_model"):
+                raise AuditTrailActionForbidden(
+                    "Updating an anchor-only audited instance",
+                    reason="anchor-only rows are immutable after creation",
+                    alternative="Soft-delete this row and create a new one instead.",
+                )
             if self.__dict__.get("_pending_state") is not None:
                 # Always lock and re-check: a locally equal draft can still be stale.
                 self._commit_update_checked(event)
@@ -582,6 +779,11 @@ class AuditedModel(models.Model):
         self.__dict__["_frozen_pk"] = self.pk
         self.__dict__["_frozen_created_event_id"] = self.created_event_id
         self.__dict__["_frozen_anchor_values"] = _snapshot_anchor_values(self)
+
+        if not hasattr(self, "_state_model"):
+            # anchor-only model (e.g. an audited through model): no state row to version
+            return
+
         draft = self._draft_state
         draft.created_event = event
         # The draft may have been built before the anchor had a primary key.
@@ -808,7 +1010,7 @@ def _split_audited_model(sender, **kwargs):
                     "constraints": [
                         models.UniqueConstraint(
                             fields=["anchor"],
-                            condition=models.Q(revoked_event__isnull=True),
+                            condition=Q(revoked_event__isnull=True),
                             name=constraint_name,
                         )
                     ],
@@ -829,3 +1031,28 @@ def _split_audited_model(sender, **kwargs):
 
     # Delete _state_spec, it only holds temporary state for this function.
     delattr(sender, "_state_spec")
+
+
+def _install_audited_m2m_descriptor(model):
+    for field in model._meta.local_many_to_many:
+        target = field.remote_field.model
+        if not isinstance(target, type):
+            continue  # unresolved forward reference; AppConfig.ready() retries
+        touches_audited = issubclass(model, AuditedModel) or (
+            not target._meta.proxy and issubclass(target, AuditedModel)
+        )
+        if not touches_audited:
+            continue
+        forward = getattr(model, field.name, None)
+        if isinstance(forward, ManyToManyDescriptor) and not isinstance(forward, _AuditedM2MDescriptor):
+            setattr(model, field.name, _AuditedM2MDescriptor(forward.rel, reverse=forward.reverse))
+        accessor = field.remote_field.get_accessor_name()
+        if accessor:
+            reverse = getattr(target, accessor, None)
+            if isinstance(reverse, ManyToManyDescriptor) and not isinstance(reverse, _AuditedM2MDescriptor):
+                setattr(target, accessor, _AuditedM2MDescriptor(reverse.rel, reverse=reverse.reverse))
+
+
+@receiver(class_prepared)
+def _install_audited_m2m(sender, **kwargs):
+    _install_audited_m2m_descriptor(sender)
