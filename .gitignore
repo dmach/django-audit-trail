@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+
+# test migrations are always generated during tests
+tests/migrations/[0-9]*.py
+
+# we don't want migrations in git during development
+src/django_audit_trail/migrations/[0-9]*.py

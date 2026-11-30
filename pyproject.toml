@@ -1,0 +1,58 @@
+[project]
+name = "django-audit-trail"
+version = "0.1.0"
+description = "Transparent audit trail for Django models: queryable history, time-travel queries, and an append-only ORM-guarded timeline."
+readme = "README.md"
+license = "GPL-2.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "Daniel Mach", email = "daniel.mach@suse.com" },
+]
+keywords = ["django", "audit", "audit-trail", "history", "time-travel", "soft-delete"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: 3.16",
+    "Topic :: Database",
+]
+dependencies = [
+    "django>=5.2,<6.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0",
+    "pytest-django>=4.11.0",
+    "pytest-postgresql",
+    "psycopg",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# SIM117 - nested 'with' statements are allowed
+ignore = ["SIM117"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+python_files = ["test_*.py"]
+testpaths = ["tests"]
+pythonpath = "."
+# set postgresql_exec to resolve 'Could not find pg_config executable' errors during testing
+postgresql_exec = "/usr/bin/pg_ctl"
