@@ -900,6 +900,17 @@ class AuditedModel(models.Model):
         locked = self._locked_anchor()
         if locked.revoked_event_id is not None:
             return 0, {}
+        if hasattr(self, "_state_model"):
+            current = self._single_active(list(type(self)._active_states().filter(anchor=locked)))
+            current_event_id = current.created_event_id
+        else:
+            current_event_id = locked.created_event_id
+        if current_event_id is not None and event.pk < current_event_id:
+            raise AuditTrailError(
+                f"Delete event {event.pk} predates the current state, "
+                f"written at event {current_event_id}. "
+                "Re-run this operation in a fresh audit_trail_event() context."
+            )
         locked.revoked_event = event
         # Anchor-only revocation: state rows stay untouched so the history of a deleted object remains readable.
         super(AuditedModel, locked).save_base(update_fields=["revoked_event"])

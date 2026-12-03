@@ -155,17 +155,22 @@ def test_concurrent_update_vs_delete_stays_consistent(alice, bob):
 
         outcomes = _run_contended([updater, deleter])
         fresh = Article.all_objects.get(pk=pk)
-        assert fresh.revoked_event_id is not None
         assert _active_state_count(pk) == 1
         row = ArticleState.objects.filter(anchor_id=pk, revoked_event__isnull=True).get()
-        if isinstance(outcomes[0], Exception):
-            # Deleter won the race: the update hit the revoked anchor, originals survive.
-            assert isinstance(outcomes[0], AuditTrailActionForbidden)
+        if fresh.revoked_event_id is not None:
             assert outcomes[1] == "ok"
-            assert (row.title, row.body) == ("T", "B")
+            if isinstance(outcomes[0], Exception):
+                # Deleter won the race: the update hit the revoked anchor, originals survive.
+                assert isinstance(outcomes[0], AuditTrailActionForbidden)
+                assert (row.title, row.body) == ("T", "B")
+            else:
+                # Updater committed first and the delete event was also current.
+                assert (row.title, row.body) == ("U", "B")
         else:
-            # Updater committed first: the delete then revoked the updated row.
-            assert outcomes[1] == "ok"
+            # The delete opened an older event than the committed update: late arrival.
+            assert outcomes[0] == "ok"
+            assert isinstance(outcomes[1], AuditTrailError)
+            assert "predates the current state" in str(outcomes[1])
             assert (row.title, row.body) == ("U", "B")
 
 

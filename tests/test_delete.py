@@ -5,7 +5,8 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
 from django_audit_trail import AuditTrailActionForbidden, AuditTrailError, audit_trail_event
-from tests.models import Article, ArticleState
+from django_audit_trail.context import _active_event
+from tests.models import Article, ArticleState, ArticleTag, Tag
 
 
 def _create(title="T", body="B", user=None):
@@ -122,3 +123,54 @@ def test_delete_rejects_keep_parents_and_non_default_using(alice):
         with pytest.raises(AuditTrailActionForbidden, match="multi-database"):
             article.delete(using="replica")
     assert Article.objects.filter(pk=article.pk).exists()
+
+
+@pytest.mark.django_db
+def test_late_delete_is_rejected(alice):
+    with audit_trail_event(user=alice) as old_event:
+        article = Article()
+        article.title = "T"
+        article.body = "B"
+        article.save()
+    with audit_trail_event(user=alice):
+        article.title = "T2"
+        article.save()
+
+    view = Article.objects.get(pk=article.pk)
+    with audit_trail_event(user=alice):
+        token = _active_event.set(old_event)
+        try:
+            with pytest.raises(AuditTrailError, match="predates the current state"):
+                view.delete()
+        finally:
+            _active_event.reset(token)
+
+    assert Article.objects.get(pk=article.pk).revoked_event_id is None
+
+
+@pytest.mark.django_db
+def test_late_through_delete_is_rejected(alice):
+    with audit_trail_event(user=alice) as old_event:
+        pass
+    with audit_trail_event(user=alice):
+        article = Article()
+        article.title = "T"
+        article.body = "B"
+        article.save()
+        tag = Tag()
+        tag.name = "x"
+        tag.save()
+    with audit_trail_event(user=alice):
+        link = ArticleTag(article=article, tag=tag)
+        link.save()
+
+    view = ArticleTag.objects.get(pk=link.pk)
+    with audit_trail_event(user=alice):
+        token = _active_event.set(old_event)
+        try:
+            with pytest.raises(AuditTrailError, match="predates the current state"):
+                view.delete()
+        finally:
+            _active_event.reset(token)
+
+    assert ArticleTag.all_objects.get(pk=link.pk).revoked_event_id is None

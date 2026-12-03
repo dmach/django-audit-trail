@@ -255,8 +255,8 @@ def test_query_count_for_dirty_save_and_delete(alice):
     with audit_trail_event(user=alice):
         with CaptureQueriesContext(connection) as captured:
             fetched.delete()
-    # anchor lock + revocation update
-    assert len(captured.captured_queries) == 2
+    # anchor lock + active state read + revocation update
+    assert len(captured.captured_queries) == 3
 
 
 @pytest.mark.django_db
