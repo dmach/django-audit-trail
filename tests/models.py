@@ -28,6 +28,10 @@ class Label(models.Model):
     name = models.CharField(max_length=100)
 
 
+class Shelf(models.Model):
+    code = models.CharField(max_length=20, unique=True)
+
+
 class ArticleLabel(AuditedModel):
     """Audited through model linking the audited Article to the non-audited Label."""
 
@@ -50,6 +54,7 @@ class Book(AuditedModel):
         title = models.CharField(max_length=200)
         author = models.ForeignKey(Author, on_delete=models.PROTECT, null=True)
         owner = models.ForeignKey(Label, on_delete=models.PROTECT, null=True)
+        shelf = models.ForeignKey(Shelf, to_field="code", on_delete=models.PROTECT, null=True)
         parent = models.ForeignKey("tests.Book", on_delete=models.PROTECT, null=True)
 
 

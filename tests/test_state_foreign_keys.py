@@ -1,11 +1,11 @@
 """ForeignKey fields in a State class: proxy access, visibility, and validation."""
 
 import pytest
-from django.db import models
+from django.db import IntegrityError, models, transaction
 
 from django_audit_trail import AuditTrailError, audit_trail_event, audit_trail_time_travel
 from django_audit_trail.models import AuditedModel
-from tests.models import Author, Book, BookState, Label
+from tests.models import Author, Book, BookState, Label, Shelf
 
 
 def _world(user):
@@ -73,6 +73,18 @@ def test_state_fk_time_travel_uses_the_historical_target(alice):
 
 
 @pytest.mark.django_db
+def test_state_fk_after_travel_is_bound_to_the_context(alice):
+    _, book, created = _world(alice)
+    with audit_trail_time_travel(created):
+        past = Book.objects.get(pk=book.pk)
+
+    with pytest.raises(AuditTrailError, match="loaded in audit context"):
+        _ = past.author
+    with pytest.raises(AuditTrailError, match="loaded in audit context"):
+        _ = past.author_id
+
+
+@pytest.mark.django_db
 def test_state_fk_soft_deleted_target_is_hidden_at_present(alice):
     author, book, created = _world(alice)
     with audit_trail_event(user=alice):
@@ -106,6 +118,42 @@ def test_state_fk_with_non_audited_target(alice):
         book.save()
 
     assert Book.objects.get(pk=book.pk).owner == other
+
+
+@pytest.mark.django_db
+def test_state_fk_to_field_round_trip(alice):
+    shelf = Shelf.objects.create(code="S1")
+    with audit_trail_event(user=alice):
+        book = Book()
+        book.title = "Book"
+        book.shelf = shelf
+        book.save()
+
+    assert book.shelf == shelf
+    assert book.shelf_id == "S1"
+    assert BookState.objects.get(anchor=book).shelf_id == "S1"
+
+    with audit_trail_event(user=alice):
+        other = Shelf.objects.create(code="S2")
+        book.shelf_id = other.code
+        book.save()
+
+    assert Book.objects.get(pk=book.pk).shelf == other
+
+
+@pytest.mark.django_db
+def test_state_fk_target_hard_delete_is_protected(alice):
+    shelf = Shelf.objects.create(code="S1")
+    with audit_trail_event(user=alice):
+        book = Book()
+        book.title = "Book"
+        book.shelf = shelf
+        book.save()
+
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            shelf.delete()
+    assert Shelf.objects.filter(pk=shelf.pk).exists()
 
 
 @pytest.mark.django_db
@@ -174,4 +222,9 @@ def test_state_fk_rejects_unsafe_declarations():
         _define_state_model(
             "ReverseRelation",
             models.ForeignKey(Author, on_delete=models.PROTECT, related_name="books"),
+        )
+    with pytest.raises(TypeError, match="reference the anchor explicitly"):
+        _define_state_model(
+            "SelfRelation",
+            models.ForeignKey("self", on_delete=models.PROTECT),
         )

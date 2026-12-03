@@ -652,6 +652,12 @@ class AuditedModel(models.Model):
                         f"{cls.__name__}.State field '{name}' must be a ForeignKey or a concrete value field; "
                         "other relation types are not supported."
                     )
+                if field.remote_field.model == "self":
+                    raise TypeError(
+                        f"{cls.__name__}.State field '{name}' must reference the anchor explicitly, "
+                        "for example ForeignKey('app.Model', ...); 'self' would resolve to the "
+                        "generated State model instead."
+                    )
                 if field.unique:
                     raise TypeError(
                         f"{cls.__name__}.State field '{name}' must not be unique; "
