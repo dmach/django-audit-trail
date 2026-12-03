@@ -170,6 +170,11 @@ def _snapshot_anchor_values(instance):
     }
 
 
+def _state_field_attname(name, field):
+    """Return the attribute name a State field will use once it is contributed."""
+    return f"{name}_id" if isinstance(field, models.ForeignKey) else name
+
+
 class _StateField:
     def __init__(self, name):
         self.name = name
@@ -191,6 +196,49 @@ class _StateField:
         if obj.pk is not None:
             _assert_loaded_here(obj)
         setattr(obj._draft_state, self.name, value)
+
+
+class _StateRelationField:
+    """Proxy a State ForeignKey onto the anchor instance.
+
+    ``raw=False`` exposes the related object; ``raw=True`` exposes the raw
+    foreign key value (for example ``author_id``). Reads resolve through the
+    target's default manager so present visibility and time travel apply.
+    """
+
+    def __init__(self, field, *, raw=False):
+        self.field = field
+        self.raw = raw
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            # Return the descriptor itself when accessed on the class rather than an instance.
+            return self
+        if obj.pk is not None:
+            _assert_loaded_here(obj)
+        state = obj.__dict__.get("_pending_state")
+        if state is None:
+            state = obj._current_state
+        if self.raw:
+            return getattr(state, self.field.attname)
+        cached = state.__dict__.get(self.field.cache_name)
+        if cached is not None:
+            return cached
+        value = getattr(state, self.field.attname)
+        if value is None:
+            return None
+        lookup = {self.field.target_field.attname: value}
+        return self.field.remote_field.model._default_manager.get(**lookup)
+
+    def __set__(self, obj, value):
+        if obj.pk is not None:
+            _assert_loaded_here(obj)
+        state = obj._draft_state
+        if self.raw:
+            setattr(state, self.field.attname, value)
+            state.__dict__.pop(self.field.cache_name, None)
+        else:
+            setattr(state, self.field.name, value)
 
 
 def _forbid_state_write(action):
@@ -588,11 +636,40 @@ class AuditedModel(models.Model):
                     f"{cls.__name__}.State field '{name}' must not be a primary key; "
                     "the companion model owns the row identity."
                 )
-            if field.is_relation:
+            if field.many_to_many:
                 raise TypeError(
-                    f"{cls.__name__}.State field '{name}' must be a concrete value field, not a relation; "
-                    "relations on audited models are not supported. Use a non-audited side model instead."
+                    f"{cls.__name__}.State field '{name}' must not be a ManyToManyField; "
+                    "declare many-to-many relations on the anchor with an audited through model."
                 )
+            if field.one_to_one:
+                raise TypeError(
+                    f"{cls.__name__}.State field '{name}' must not be a OneToOneField; "
+                    "a unique relation cannot repeat once per state version."
+                )
+            if field.is_relation:
+                if not isinstance(field, models.ForeignKey):
+                    raise TypeError(
+                        f"{cls.__name__}.State field '{name}' must be a ForeignKey or a concrete value field; "
+                        "other relation types are not supported."
+                    )
+                if field.unique:
+                    raise TypeError(
+                        f"{cls.__name__}.State field '{name}' must not be unique; "
+                        "state rows are versioned copies and values repeat across versions."
+                    )
+                if field.remote_field.on_delete is not models.PROTECT:
+                    raise TypeError(
+                        f"{cls.__name__}.State field '{name}' must use on_delete=models.PROTECT; "
+                        "other policies could delete or rewrite the state history."
+                    )
+                related_name = field.remote_field.related_name
+                if related_name not in (None, "+"):
+                    raise TypeError(
+                        f"{cls.__name__}.State field '{name}' must not declare a reverse relation; "
+                        "use related_name='+' (or omit it) so State rows are not exposed on the target."
+                    )
+                if related_name is None:
+                    field.remote_field.related_name = "+"
 
         # The split itself is finalized by the class_prepared receiver below:
         # the companion's anchor FK needs cls._meta, which ModelBase installs only after __init_subclass__ returns.
@@ -632,8 +709,8 @@ class AuditedModel(models.Model):
             if self.pk is not None:
                 # A draft starts as a full copy of the active state, so untouched fields carry over.
                 current = self._current_state
-                for name in self._state_field_names:
-                    setattr(draft, name, getattr(current, name))
+                for attname in self._state_field_attnames:
+                    setattr(draft, attname, getattr(current, attname))
             self.__dict__["_pending_state"] = draft
         return draft
 
@@ -658,7 +735,7 @@ class AuditedModel(models.Model):
         descriptors backed by a cached state row. Without this override a
         refresh would leave stale state values (and a stale snapshot) behind.
         """
-        state_names = set(getattr(self, "_state_field_names", ()))
+        state_names = set(getattr(self, "_state_field_names", ())) | set(getattr(self, "_state_field_attnames", ()))
         if fields is not None and set(fields) & state_names:
             requested = ", ".join(sorted(set(fields) & state_names))
             raise AuditTrailError(
@@ -869,7 +946,7 @@ class AuditedModel(models.Model):
                 "Re-run this operation in a fresh audit_trail_event() context."
             )
         draft = self.__dict__["_pending_state"]
-        if any(getattr(draft, name) != getattr(fresh, name) for name in self._state_field_names):
+        if any(getattr(draft, attname) != getattr(fresh, attname) for attname in self._state_field_attnames):
             self._commit_update(event, fresh)
 
     def _commit_update(self, event, current):
@@ -962,6 +1039,7 @@ def _split_audited_model(sender, **kwargs):
         "pk",
         "_state_model",
         "_state_field_names",
+        "_state_field_attnames",
         "_state_instance",
         "_draft_state",
         "_pending_state",
@@ -975,17 +1053,27 @@ def _split_audited_model(sender, **kwargs):
     }
     reserved_names.update(dir(models.Model))
 
+    field_attnames = {name: _state_field_attname(name, field) for name, field in state_fields.items()}
+
+    seen_names = {}
     for name in state_fields:
-        if name in anchor_names:
-            raise TypeError(
-                f"{sender.__name__}.State field '{name}' clashes with anchor field '{name}'. "
-                "Rename the state field or the anchor field."
-            )
-        if name.startswith("_") or name in reserved_names or hasattr(sender, name):
-            raise TypeError(
-                f"{sender.__name__}.State field '{name}' clashes with an existing anchor attribute. "
-                "Rename the state field."
-            )
+        for candidate in {name, field_attnames[name]}:
+            owner = seen_names.setdefault(candidate, name)
+            if owner != name:
+                raise TypeError(
+                    f"{sender.__name__}.State field '{name}' clashes with State field '{owner}' "
+                    f"through the attribute '{candidate}'. Rename one of them."
+                )
+            if candidate in anchor_names:
+                raise TypeError(
+                    f"{sender.__name__}.State field '{name}' clashes with anchor field '{candidate}'. "
+                    "Rename the state field or the anchor field."
+                )
+            if candidate.startswith("_") or candidate in reserved_names or hasattr(sender, candidate):
+                raise TypeError(
+                    f"{sender.__name__}.State field '{name}' clashes with an existing anchor attribute "
+                    f"'{candidate}'. Rename the state field."
+                )
 
     constraint_name = _one_active_state_constraint_name(meta.app_label, meta.model_name)
 
@@ -1021,10 +1109,17 @@ def _split_audited_model(sender, **kwargs):
     sender._state_model = state_model
     # Shared by draft materialization and no-op detection.
     sender._state_field_names = tuple(state_fields)
+    sender._state_field_attnames = tuple(field_attnames.values())
 
     # Create accessors to the state fields in the anchor model.
-    for name in state_fields:
-        setattr(sender, name, _StateField(name))
+    for name, field in state_fields.items():
+        if isinstance(field, models.ForeignKey):
+            setattr(sender, name, _StateRelationField(field))
+            attname = field_attnames[name]
+            if attname != name:
+                setattr(sender, attname, _StateRelationField(field, raw=True))
+        else:
+            setattr(sender, name, _StateField(name))
 
     # Keep the declared State class as a harmless namespace for introspection.
     # The generated companion model (sender._state_model) owns the actual fields.

@@ -6,7 +6,12 @@ from django.db import IntegrityError, connection, models
 from django.test.utils import CaptureQueriesContext
 
 from django_audit_trail import AuditTrailActionForbidden, AuditTrailError, Event, audit_trail_event
-from django_audit_trail.models import AuditedModel, _one_active_state_constraint_name, _StateField
+from django_audit_trail.models import (
+    AuditedModel,
+    _one_active_state_constraint_name,
+    _StateField,
+    _StateRelationField,
+)
 from tests.helpers import deregister_new_models
 from tests.models import Article, ArticleState, IsbnArticle, IsbnArticleState, Notebook, NotebookState
 
@@ -160,14 +165,20 @@ def test_state_field_clashing_with_anchor_attribute_is_rejected():
         define_clashing_model()
 
 
-def test_state_relational_field_is_rejected():
-    def define_relational_model():
-        class Relational(AuditedModel):
-            class State:
-                tag = models.ForeignKey("tests.Tag", on_delete=models.PROTECT)
+def test_state_foreign_key_is_accepted():
+    before = set(apps.all_models["tests"])
+    try:
 
-    with pytest.raises(TypeError, match="relations on audited models are not supported"):
-        define_relational_model()
+        class WithFk(AuditedModel):
+            class State:
+                target = models.ForeignKey(Notebook, on_delete=models.PROTECT)
+
+        assert isinstance(WithFk.target, _StateRelationField)
+        field = WithFk._state_model._meta.get_field("target")
+        assert field.remote_field.on_delete is models.PROTECT
+        assert field.remote_field.related_name == "+"
+    finally:
+        deregister_new_models("tests", before)
 
 
 def test_state_primary_key_field_is_rejected():

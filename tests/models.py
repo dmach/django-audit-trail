@@ -40,6 +40,19 @@ class Notebook(AuditedModel):
         text = models.TextField()
 
 
+class Author(AuditedModel):
+    class State:
+        name = models.CharField(max_length=100)
+
+
+class Book(AuditedModel):
+    class State:
+        title = models.CharField(max_length=200)
+        author = models.ForeignKey(Author, on_delete=models.PROTECT, null=True)
+        owner = models.ForeignKey(Label, on_delete=models.PROTECT, null=True)
+        parent = models.ForeignKey("tests.Book", on_delete=models.PROTECT, null=True)
+
+
 class IsbnArticle(AuditedModel):
     isbn = models.CharField(max_length=13, unique=True)
 
@@ -49,4 +62,6 @@ class IsbnArticle(AuditedModel):
 
 ArticleState = Article._state_model
 NotebookState = Notebook._state_model
+AuthorState = Author._state_model
+BookState = Book._state_model
 IsbnArticleState = IsbnArticle._state_model
