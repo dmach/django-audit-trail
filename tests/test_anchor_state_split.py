@@ -217,6 +217,35 @@ def test_state_inherited_fields_are_rejected():
         define_inheriting_model()
 
 
+def test_state_on_abstract_base_is_rejected_on_concrete_child():
+    class AbstractWithState(AuditedModel):
+        class State:
+            value = models.CharField(max_length=10)
+
+        class Meta:
+            abstract = True
+
+    with pytest.raises(TypeError, match="inherits State"):
+
+        class ConcreteChild(AbstractWithState):
+            pass
+
+
+def test_inherited_and_local_state_is_rejected():
+    class AbstractWithState(AuditedModel):
+        class State:
+            value = models.CharField(max_length=10)
+
+        class Meta:
+            abstract = True
+
+    with pytest.raises(TypeError, match="also declares"):
+
+        class ConcreteChild(AbstractWithState):
+            class State:
+                other = models.CharField(max_length=10)
+
+
 @pytest.mark.django_db
 def test_custom_anchor_field_is_allowed_and_queryable(alice):
     with audit_trail_event(user=alice):

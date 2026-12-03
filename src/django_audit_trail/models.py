@@ -602,8 +602,20 @@ class AuditedModel(models.Model):
         super().__init_subclass__(**kwargs)
 
         state_cls = vars(cls).get("State")
+        inherited_spec = getattr(cls, "_state_spec", None)
         if state_cls is None:
+            if inherited_spec is not None:
+                raise TypeError(
+                    f"{cls.__name__} inherits State from an abstract audited base; "
+                    "declare State on each concrete model."
+                )
             return
+
+        if inherited_spec is not None:
+            raise TypeError(
+                f"{cls.__name__} inherits State from an abstract audited base and also declares "
+                "its own State; declare State only on the concrete model."
+            )
 
         if not isinstance(state_cls, type):
             raise TypeError(f"{cls.__name__}.State must be a class.")
